@@ -21,7 +21,7 @@ function executar() {
     var r = chamar_({ acao: 'fila' });
     enviarFila_(r.fila);
     importarAlertas_(desde);
-    procurarEntrevistas_(r.empresas, desde);
+    procurarEntrevistas_(r.empresas, desde - 60 * 6e4); // a busca do Gmail pode demorar a mostrar mensagens novas
     p.setProperty('ULTIMA', String(agora));
   } finally { trava.releaseLock(); }
 }
@@ -31,9 +31,14 @@ function enviarFila_(fila) {
     try {
       var pdf = Utilities.newBlob(v.html, 'text/html', 'curriculo.html').getAs('application/pdf').setName('Curriculo ' + v.nome + '.pdf');
       GmailApp.sendEmail(v.para, v.assunto, v.corpo, { attachments: [pdf], name: v.nome });
-    } catch (e) { chamar_({ acao: 'falhou', id: v.id, erro: String(e.message || e) }); return; }
-    chamar_({ acao: 'enviada', id: v.id });
+    } catch (e) { informar_({ acao: 'falhou', id: v.id, erro: String(e.message || e) }); return; }
+    informar_({ acao: 'enviada', id: v.id });
   });
+}
+
+// O e-mail já saiu: insiste no aviso ao Cronos e nunca interrompe as próximas candidaturas.
+function informar_(corpo) {
+  for (var i = 0; i < 3; i++) { try { return chamar_(corpo); } catch (e) { Logger.log(e); Utilities.sleep(2000); } }
 }
 
 function mensagensNovas_(busca, desde) {
@@ -45,15 +50,17 @@ function mensagensNovas_(busca, desde) {
 }
 
 function procurarEntrevistas_(empresas, desde) {
-  var eu = Session.getEffectiveUser().getEmail();
+  var eu = Session.getEffectiveUser().getEmail(), p = PropertiesService.getScriptProperties(), vistas = JSON.parse(p.getProperty('AVISADAS') || '[]');
   mensagensNovas_('in:inbox (entrevista OR interview OR "processo seletivo" OR "próxima etapa")', desde).forEach(function (x) {
     var m = x.m, de = m.getFrom(), corpo = m.getPlainBody();
-    if (de.indexOf(eu) >= 0) return;
+    if (de.indexOf(eu) >= 0 || vistas.indexOf(m.getId()) >= 0) return;
     var vaga = acharVaga(de, m.getSubject() + ' ' + corpo.slice(0, 6000), empresas);
     if (!ehEntrevista(m.getSubject(), corpo, !!vaga)) return;
     GmailApp.sendEmail(eu, 'Cronos: possível entrevista' + (vaga ? ' na ' + vaga.empresa : ''),
       'Chegou uma mensagem que parece convite para entrevista.\n\n' + (vaga ? 'Vaga: ' + vaga.cargo + ', ' + vaga.empresa + '\n' : '') + 'De: ' + de + '\nAssunto: ' + m.getSubject() + '\n\nAbrir: ' + x.link + '\n\nConfira o remetente antes de enviar documentos ou dados pessoais.');
-    if (vaga) chamar_({ acao: 'entrevista', id: vaga.id, assunto: m.getSubject(), link: x.link });
+    vistas = vistas.concat(m.getId()).slice(-100);
+    p.setProperty('AVISADAS', JSON.stringify(vistas));
+    if (vaga) informar_({ acao: 'entrevista', id: vaga.id, assunto: m.getSubject(), link: x.link });
   });
 }
 
