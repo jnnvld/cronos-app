@@ -1,0 +1,118 @@
+/**
+ * Cronos + Gmail. Roda na SUA conta Google (script.google.com), sem custo.
+ * 1. Envia por e-mail as candidaturas liberadas no Cronos, com o currículo em PDF.
+ * 2. Procura convites de entrevista e avisa você por e-mail.
+ * 3. Importa vagas dos alertas que o LinkedIn já manda para a sua caixa.
+ * Configure em Configurações do projeto > Propriedades do script: CRONOS_URL e CRONOS_TOKEN.
+ */
+function instalar() {
+  chamar_({ acao: 'fila_teste' }, true); // confere endereço e token antes de ligar
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'executar') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('executar').timeBased().everyMinutes(15).create();
+  Logger.log('Pronto. O Cronos vai verificar a cada 15 minutos.');
+}
+
+function executar() {
+  var trava = LockService.getScriptLock();
+  if (!trava.tryLock(1000)) return;
+  try {
+    var p = PropertiesService.getScriptProperties(), agora = Date.now();
+    var desde = Number(p.getProperty('ULTIMA') || agora - 3 * 864e5); // só mensagens ainda não vistas
+    var r = chamar_({ acao: 'fila' });
+    enviarFila_(r.fila);
+    importarAlertas_(desde);
+    procurarEntrevistas_(r.empresas, desde);
+    p.setProperty('ULTIMA', String(agora));
+  } finally { trava.releaseLock(); }
+}
+
+function enviarFila_(fila) {
+  fila.forEach(function (v) {
+    try {
+      var pdf = Utilities.newBlob(v.html, 'text/html', 'curriculo.html').getAs('application/pdf').setName('Curriculo ' + v.nome + '.pdf');
+      GmailApp.sendEmail(v.para, v.assunto, v.corpo, { attachments: [pdf], name: v.nome });
+    } catch (e) { chamar_({ acao: 'falhou', id: v.id, erro: String(e.message || e) }); return; }
+    chamar_({ acao: 'enviada', id: v.id });
+  });
+}
+
+function mensagensNovas_(busca, desde) {
+  var r = [];
+  GmailApp.search(busca + ' newer_than:4d', 0, 40).forEach(function (c) {
+    c.getMessages().forEach(function (m) { if (m.getDate().getTime() >= desde) r.push({ m: m, link: c.getPermalink() }); });
+  });
+  return r;
+}
+
+function procurarEntrevistas_(empresas, desde) {
+  var eu = Session.getEffectiveUser().getEmail();
+  mensagensNovas_('in:inbox (entrevista OR interview OR "processo seletivo" OR "próxima etapa")', desde).forEach(function (x) {
+    var m = x.m, de = m.getFrom(), corpo = m.getPlainBody();
+    if (de.indexOf(eu) >= 0) return;
+    var vaga = acharVaga(de, m.getSubject() + ' ' + corpo.slice(0, 6000), empresas);
+    if (!ehEntrevista(m.getSubject(), corpo, !!vaga)) return;
+    GmailApp.sendEmail(eu, 'Cronos: possível entrevista' + (vaga ? ' na ' + vaga.empresa : ''),
+      'Chegou uma mensagem que parece convite para entrevista.\n\n' + (vaga ? 'Vaga: ' + vaga.cargo + ', ' + vaga.empresa + '\n' : '') + 'De: ' + de + '\nAssunto: ' + m.getSubject() + '\n\nAbrir: ' + x.link + '\n\nConfira o remetente antes de enviar documentos ou dados pessoais.');
+    if (vaga) chamar_({ acao: 'entrevista', id: vaga.id, assunto: m.getSubject(), link: x.link });
+  });
+}
+
+function importarAlertas_(desde) {
+  var vagas = [];
+  mensagensNovas_('from:linkedin.com (vaga OR vagas OR jobs)', desde).forEach(function (x) {
+    if (/@(?:[\w-]+\.)*linkedin\.com>?$/i.test(x.m.getFrom())) vagas = vagas.concat(lerAlerta(x.m.getBody()));
+  });
+  for (var i = 0; i < vagas.length; i += 50) chamar_({ acao: 'importar', vagas: vagas.slice(i, i + 50) }); // o servidor ignora repetidas
+}
+
+/* Funções puras, cobertas por testes automáticos. */
+function semAcento_(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+
+function ehEntrevista(assunto, corpo, conhecida) {
+  var a = semAcento_(assunto), t = a + ' ' + semAcento_(corpo).slice(0, 6000);
+  if (/newsletter|dicas (de|para)|como se preparar|webinar|curso|unsubscribe from job alerts/.test(a)) return false;
+  if (/infelizmente|nao (foi|sera) possivel (seguir|avancar|prosseguir)|optamos por (seguir|outros)|unfortunately/.test(t)) return false;
+  var convite = /(convid\w+|agend\w+|marcar|confirm\w+|disponibilidade|invite|schedule)[^.]{0,120}(entrevista|interview|bate[- ]?papo)|(entrevista|interview)[^.]{0,120}(agendad\w+|marcad\w+|confirmad\w+|as \d{1,2}[:h]|meet\.google|teams\.|zoom)/.test(t);
+  return convite || (conhecida && /entrevista|interview/.test(a));
+}
+
+function acharVaga(de, texto, empresas) {
+  var dominio = (String(de).match(/@([\w.-]+)/) || [])[1] || '', t = semAcento_(texto + ' ' + de);
+  var livres = /^(gmail|hotmail|outlook|yahoo|live|icloud|uol|bol|terra)\./;
+  for (var i = 0; i < empresas.length; i++) {
+    var d = (empresas[i].email.match(/@([\w.-]+)/) || [])[1] || '';
+    if (empresas[i].email && String(de).toLowerCase().indexOf(empresas[i].email.toLowerCase()) >= 0) return empresas[i];
+    if (d && d.toLowerCase() === dominio.toLowerCase() && !livres.test(d)) return empresas[i];
+  }
+  for (var j = 0; j < empresas.length; j++) {
+    var n = semAcento_(empresas[j].empresa).replace(/[^a-z0-9 ]/g, ' ').trim();
+    if (n.length >= 4 && new RegExp('\\b' + n.replace(/ +/g, '\\W+') + '\\b').test(t)) return empresas[j];
+  }
+  return null;
+}
+
+function lerAlerta(html) {
+  var r = {}, re = /<a\b[^>]*href="([^"]*linkedin\.com\/(?:comm\/)?jobs\/view\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, m;
+  while ((m = re.exec(html))) {
+    var link = m[1].replace(/&amp;/g, '&'), id = (link.match(/\/view\/(?:[^\/?]*-)?(\d{6,})/) || [])[1];
+    if (!id) continue;
+    var texto = m[2].replace(/<br\s*\/?>|<\/(p|div|td|tr|h\d)>/gi, '\n').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').split('\n').map(function (x) { return x.replace(/\s+/g, ' ').trim(); }).filter(String);
+    if (!r[id]) r[id] = { link: link, cargo: '', empresa: '', local: '' };
+    if (texto[0] && !r[id].cargo && !/^(ver|view|candidat|apply)/i.test(texto[0])) {
+      r[id].cargo = texto[0];
+      var p = (texto[1] || '').split(' · ');
+      r[id].empresa = p[0] || ''; r[id].local = p[1] || '';
+    }
+  }
+  return Object.keys(r).map(function (k) { return r[k]; });
+}
+
+function chamar_(corpo, teste) {
+  var p = PropertiesService.getScriptProperties(), url = p.getProperty('CRONOS_URL'), token = p.getProperty('CRONOS_TOKEN');
+  if (!url || !token) throw new Error('Preencha CRONOS_URL e CRONOS_TOKEN nas propriedades do script.');
+  var r = UrlFetchApp.fetch(url, { method: 'post', contentType: 'application/json', headers: { 'x-cronos-token': token }, payload: JSON.stringify(corpo), muteHttpExceptions: true });
+  var cod = r.getResponseCode();
+  if (teste && cod === 400) return {}; // token aceito, ação de teste recusada de propósito
+  if (cod !== 200) throw new Error('Cronos respondeu ' + cod + ': ' + r.getContentText().slice(0, 200));
+  return JSON.parse(r.getContentText());
+}
